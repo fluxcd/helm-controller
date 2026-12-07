@@ -168,6 +168,64 @@ func TestUninstall_Reconcile(t *testing.T) {
 			wantErrString:  "context deadline exceeded",
 		},
 		{
+			name: "uninstall failure ignores stale test success",
+			releases: func(namespace string) []*helmrelease.Release {
+				return []*helmrelease.Release{
+					testutil.BuildRelease(&helmrelease.MockReleaseOptions{
+						Name:      mockReleaseName,
+						Namespace: namespace,
+						Version:   1,
+						Status:    helmreleasecommon.StatusDeployed,
+						Chart:     testutil.BuildChart(testutil.ChartWithFailingHook()),
+					}, testutil.ReleaseWithFailingHook()),
+				}
+			},
+			spec: func(spec *v2.HelmReleaseSpec) {
+				spec.Uninstall = &v2.Uninstall{
+					KeepHistory: true,
+				}
+				spec.Test = &v2.Test{
+					Enable: true,
+				}
+			},
+			status: func(releases []*helmrelease.Release) v2.HelmReleaseStatus {
+				return v2.HelmReleaseStatus{
+					History: v2.Snapshots{
+						release.ObservedToSnapshot(release.ObserveRelease(releases[0])),
+					},
+					Conditions: []metav1.Condition{
+						{
+							Type:               v2.TestSuccessCondition,
+							Status:             metav1.ConditionTrue,
+							Reason:             v2.TestSucceededReason,
+							Message:            "test hook(s) succeeded",
+							ObservedGeneration: 0,
+						},
+						{
+							Type:               v2.RemediatedCondition,
+							Status:             metav1.ConditionTrue,
+							Reason:             v2.RollbackSucceededReason,
+							Message:            "Rollback finished",
+							ObservedGeneration: 0,
+						},
+					},
+				}
+			},
+			expectConditions: []metav1.Condition{
+				*conditions.FalseCondition(meta.ReadyCondition, v2.UninstallFailedReason,
+					"context deadline exceeded"),
+				*conditions.FalseCondition(v2.ReleasedCondition, v2.UninstallFailedReason,
+					"context deadline exceeded"),
+			},
+			expectHistory: func(namespace string, releases []*helmrelease.Release) v2.Snapshots {
+				return v2.Snapshots{
+					observeReleaseWithAction(releases[0], v2.ReleaseActionUninstall),
+				}
+			},
+			expectFailures: 1,
+			wantErrString:  "context deadline exceeded",
+		},
+		{
 			name: "uninstall failure without storage update",
 			driver: func(driver helmdriver.Driver) helmdriver.Driver {
 				return &storage.Failing{

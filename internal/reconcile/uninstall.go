@@ -87,6 +87,10 @@ func (r *Uninstall) Reconcile(ctx context.Context, req *Request) error {
 
 	defer summarize(req)
 
+	// A previous test or remediation result does not describe this uninstall.
+	conditions.Delete(req.Object, v2.TestSuccessCondition)
+	conditions.Delete(req.Object, v2.RemediatedCondition)
+
 	// Require current to run uninstall.
 	if cur == nil {
 		return fmt.Errorf("%w: required to uninstall", ErrNoLatest)
