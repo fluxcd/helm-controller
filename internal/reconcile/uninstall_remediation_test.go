@@ -122,6 +122,51 @@ func TestUninstallRemediation_Reconcile(t *testing.T) {
 			},
 		},
 		{
+			name: "uninstall success replaces stale upgrade failure in Ready",
+			releases: func(namespace string) []*helmrelease.Release {
+				return []*helmrelease.Release{
+					testutil.BuildRelease(&helmrelease.MockReleaseOptions{
+						Name:      mockReleaseName,
+						Namespace: namespace,
+						Version:   1,
+						Chart:     testutil.BuildChart(),
+						Status:    helmreleasecommon.StatusFailed,
+					}),
+				}
+			},
+			spec: func(spec *v2.HelmReleaseSpec) {
+				spec.Uninstall = &v2.Uninstall{
+					KeepHistory: true,
+				}
+			},
+			status: func(releases []*helmrelease.Release) v2.HelmReleaseStatus {
+				return v2.HelmReleaseStatus{
+					History: v2.Snapshots{
+						release.ObservedToSnapshot(release.ObserveRelease(releases[0])),
+					},
+					Conditions: []metav1.Condition{
+						*conditions.FalseCondition(v2.ReleasedCondition, v2.UpgradeFailedReason,
+							"Helm upgrade failed: timed out"),
+						*conditions.FalseCondition(meta.ReadyCondition, v2.UpgradeFailedReason,
+							"Helm upgrade failed: timed out"),
+					},
+				}
+			},
+			expectConditions: []metav1.Condition{
+				*conditions.FalseCondition(v2.ReleasedCondition, v2.UpgradeFailedReason,
+					"Helm upgrade failed: timed out"),
+				*conditions.TrueCondition(v2.RemediatedCondition, v2.UninstallSucceededReason,
+					"Helm uninstall remediation for release"),
+				*conditions.FalseCondition(meta.ReadyCondition, v2.UninstallSucceededReason,
+					"Helm uninstall remediation for release"),
+			},
+			expectHistory: func(releases []*helmrelease.Release) v2.Snapshots {
+				return v2.Snapshots{
+					observeReleaseWithAction(releases[0], v2.ReleaseActionUninstallRemediation),
+				}
+			},
+		},
+		{
 			name: "uninstall failure",
 			releases: func(namespace string) []*helmrelease.Release {
 				return []*helmrelease.Release{
