@@ -25,6 +25,13 @@ import (
 	v2 "github.com/fluxcd/helm-controller/api/v2"
 )
 
+func TestAllowsAccessToNilRef(t *testing.T) {
+	obj := &v2.HelmRelease{Name: "some-name", Namespace: "some-namespace"}
+	if err := AllowsAccessTo(obj, nil); err == nil {
+		t.Fatal("AllowsAccessTo() error = nil, want missing reference")
+	}
+}
+
 func TestAllowsAccessTo(t *testing.T) {
 	tests := []struct {
 		name    string

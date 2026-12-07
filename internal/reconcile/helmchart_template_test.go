@@ -659,6 +659,24 @@ func TestHelmChartTemplate_reconcileDelete(t *testing.T) {
 		).To(Succeed())
 	})
 
+	t.Run("unparsable Status.HelmChart is cleared", func(t *testing.T) {
+		g := NewWithT(t)
+
+		r := &HelmChartTemplate{
+			client: fake.NewClientBuilder().WithScheme(NewTestScheme()).Build(),
+		}
+		obj := &v2.HelmRelease{
+			Name:      "release",
+			Namespace: "default",
+			Status: v2.HelmReleaseStatus{
+				HelmChart: "default/podinfo/extra/segment",
+			},
+		}
+		err := r.reconcileDelete(context.TODO(), obj)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(obj.Status.HelmChart).To(BeEmpty())
+	})
+
 	t.Run("empty Status.HelmChart", func(t *testing.T) {
 		g := NewWithT(t)
 
