@@ -524,6 +524,72 @@ func Test_summarize(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:       "with stale observed generation in priority order",
+			generation: 5,
+			spec: &v2.HelmReleaseSpec{
+				Test: &v2.Test{
+					Enable: true,
+				},
+			},
+			status: v2.HelmReleaseStatus{
+				Conditions: []metav1.Condition{
+					{
+						Type:               v2.RemediatedCondition,
+						Status:             metav1.ConditionTrue,
+						Reason:             v2.RollbackSucceededReason,
+						Message:            "Rollback finished",
+						ObservedGeneration: 3,
+					},
+					{
+						Type:               v2.TestSuccessCondition,
+						Status:             metav1.ConditionFalse,
+						Reason:             v2.TestFailedReason,
+						Message:            "test hook(s) failure",
+						ObservedGeneration: 2,
+					},
+					{
+						Type:               v2.ReleasedCondition,
+						Status:             metav1.ConditionTrue,
+						Reason:             v2.UpgradeSucceededReason,
+						Message:            "Upgrade finished",
+						ObservedGeneration: 4,
+					},
+				},
+			},
+			expectedStatus: &v2.HelmReleaseStatus{
+				Conditions: []metav1.Condition{
+					{
+						Type:               meta.ReadyCondition,
+						Status:             metav1.ConditionTrue,
+						Reason:             v2.UpgradeSucceededReason,
+						Message:            "Upgrade finished",
+						ObservedGeneration: 5,
+					},
+					{
+						Type:               v2.RemediatedCondition,
+						Status:             metav1.ConditionTrue,
+						Reason:             v2.RollbackSucceededReason,
+						Message:            "Rollback finished",
+						ObservedGeneration: 3,
+					},
+					{
+						Type:               v2.TestSuccessCondition,
+						Status:             metav1.ConditionFalse,
+						Reason:             v2.TestFailedReason,
+						Message:            "test hook(s) failure",
+						ObservedGeneration: 2,
+					},
+					{
+						Type:               v2.ReleasedCondition,
+						Status:             metav1.ConditionTrue,
+						Reason:             v2.UpgradeSucceededReason,
+						Message:            "Upgrade finished",
+						ObservedGeneration: 4,
+					},
+				},
+			},
+		},
 	}
 
 	for _, tt := range tests {
