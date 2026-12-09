@@ -185,6 +185,14 @@ func (r *HelmChartTemplate) Reconcile(ctx context.Context, req *Request) error {
 func (r *HelmChartTemplate) reconcileDelete(ctx context.Context, obj *v2.HelmRelease) error {
 	if !obj.Spec.Suspend && obj.Status.HasChart() {
 		ref := obj.Status.GetHelmChartReference()
+		if ref == nil {
+			// status.helmChart is set but is not <namespace>/<name> or
+			// <kind>/<namespace>/<name>. No chart can be fetched, and
+			// another retry will not parse it. Clear it so deletion
+			// can drop the finalizer.
+			obj.Status.SetChart(nil)
+			return nil
+		}
 
 		// Confirm we are allowed to fetch the chart.
 		if err := acl.AllowsAccessTo(obj, ref); err != nil {
