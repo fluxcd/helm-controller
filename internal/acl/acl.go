@@ -35,6 +35,9 @@ var (
 // AllowsAccessTo returns an error if the object does not allow access to the
 // given reference.
 func AllowsAccessTo(obj client.Object, ref *v2.HelmChartReference) error {
+	if ref == nil {
+		return fmt.Errorf("helm chart reference is missing")
+	}
 	if !AllowCrossNamespaceRef && obj.GetNamespace() != ref.Namespace {
 		msg := fmt.Sprintf("cross-namespace references are not allowed: cannot access %s", ref)
 		return acl.AccessDeniedError(msg)
