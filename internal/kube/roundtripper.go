@@ -27,6 +27,10 @@ import (
 	"strings"
 )
 
+// maxAPIServerErrorBody is the most bytes kept from a 5xx JSON response.
+// Transient etcd and raft errors are short status objects.
+const maxAPIServerErrorBody = 1 << 20
+
 type retryingRoundTripper struct {
 	wrapped http.RoundTripper
 }
@@ -49,10 +53,15 @@ func (rt *retryingRoundTripper) roundTrip(req *http.Request, retry int, prevResp
 	if resp.Header.Get("content-type") != "application/json" {
 		return resp, nil
 	}
-	b, err := io.ReadAll(resp.Body)
+	// Read one extra byte so an oversized body is detected without buffering it.
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIServerErrorBody+1))
 	resp.Body.Close()
 	if err != nil {
 		return resp, err
+	}
+	if len(b) > maxAPIServerErrorBody {
+		resp.Body = io.NopCloser(bytes.NewReader(b[:maxAPIServerErrorBody]))
+		return resp, nil
 	}
 
 	var ke kubernetesError
