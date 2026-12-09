@@ -237,7 +237,13 @@ func summarize(req *Request) {
 			return true
 		}
 
-		return (conds[i].ObservedGeneration >= conds[j].ObservedGeneration) && (iPos < jPos)
+		// Generation is the primary key. Priority only breaks a tie.
+		// An AND of the two keys does not order a newer lower-priority
+		// condition ahead of an older one that is already first.
+		if conds[i].ObservedGeneration != conds[j].ObservedGeneration {
+			return conds[i].ObservedGeneration > conds[j].ObservedGeneration
+		}
+		return iPos < jPos
 	})
 
 	status := conds[0].Status
