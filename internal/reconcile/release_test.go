@@ -611,6 +611,95 @@ func Test_summarize(t *testing.T) {
 	}
 }
 
+// Test_summarizeOrderIndependent verifies that the Ready condition does not
+// depend on the order in which the conditions are stored: the summary
+// condition with the highest generation wins, and priority only breaks a tie.
+func Test_summarizeOrderIndependent(t *testing.T) {
+	tests := []struct {
+		name       string
+		conditions []metav1.Condition
+		wantStatus metav1.ConditionStatus
+		wantReason string
+	}{
+		{
+			name: "newer Released wins over older Remediated and TestSuccess",
+			conditions: []metav1.Condition{
+				{Type: v2.RemediatedCondition, Status: metav1.ConditionTrue, Reason: v2.RollbackSucceededReason, ObservedGeneration: 3},
+				{Type: v2.TestSuccessCondition, Status: metav1.ConditionFalse, Reason: v2.TestFailedReason, ObservedGeneration: 2},
+				{Type: v2.ReleasedCondition, Status: metav1.ConditionTrue, Reason: v2.UpgradeSucceededReason, ObservedGeneration: 4},
+				{Type: v2.DriftedCondition, Status: metav1.ConditionFalse, Reason: v2.NoDriftDetectedReason, ObservedGeneration: 5},
+			},
+			wantStatus: metav1.ConditionTrue,
+			wantReason: v2.UpgradeSucceededReason,
+		},
+		{
+			name: "newer TestSuccess wins over older Released",
+			conditions: []metav1.Condition{
+				{Type: v2.ReleasedCondition, Status: metav1.ConditionTrue, Reason: v2.UpgradeSucceededReason, ObservedGeneration: 3},
+				{Type: v2.TestSuccessCondition, Status: metav1.ConditionFalse, Reason: v2.TestFailedReason, ObservedGeneration: 4},
+				{Type: v2.DriftedCondition, Status: metav1.ConditionFalse, Reason: v2.NoDriftDetectedReason, ObservedGeneration: 4},
+			},
+			wantStatus: metav1.ConditionFalse,
+			wantReason: v2.TestFailedReason,
+		},
+		{
+			name: "priority breaks a generation tie",
+			conditions: []metav1.Condition{
+				{Type: v2.ReleasedCondition, Status: metav1.ConditionFalse, Reason: v2.UpgradeFailedReason, ObservedGeneration: 4},
+				{Type: v2.TestSuccessCondition, Status: metav1.ConditionFalse, Reason: v2.TestFailedReason, ObservedGeneration: 4},
+				{Type: v2.RemediatedCondition, Status: metav1.ConditionTrue, Reason: v2.RollbackSucceededReason, ObservedGeneration: 4},
+				{Type: v2.DriftedCondition, Status: metav1.ConditionFalse, Reason: v2.NoDriftDetectedReason, ObservedGeneration: 4},
+			},
+			wantStatus: metav1.ConditionFalse,
+			wantReason: v2.RollbackSucceededReason,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, perm := range permuteConditions(tt.conditions) {
+				g := NewWithT(t)
+
+				obj := &v2.HelmRelease{
+					Generation: 5,
+					Spec: v2.HelmReleaseSpec{
+						Test: &v2.Test{Enable: true},
+					},
+					Status: v2.HelmReleaseStatus{Conditions: perm},
+				}
+				var order []string
+				for _, c := range perm {
+					order = append(order, c.Type)
+				}
+
+				summarize(&Request{Object: obj})
+
+				ready := conditions.Get(obj, meta.ReadyCondition)
+				g.Expect(ready).ToNot(BeNil(), "input order %v", order)
+				g.Expect(ready.Status).To(Equal(tt.wantStatus), "input order %v", order)
+				g.Expect(ready.Reason).To(Equal(tt.wantReason), "input order %v", order)
+			}
+		})
+	}
+}
+
+// permuteConditions returns every ordering of the given conditions.
+func permuteConditions(in []metav1.Condition) [][]metav1.Condition {
+	if len(in) <= 1 {
+		return [][]metav1.Condition{append([]metav1.Condition(nil), in...)}
+	}
+	var out [][]metav1.Condition
+	for i := range in {
+		rest := make([]metav1.Condition, 0, len(in)-1)
+		rest = append(rest, in[:i]...)
+		rest = append(rest, in[i+1:]...)
+		for _, p := range permuteConditions(rest) {
+			out = append(out, append([]metav1.Condition{in[i]}, p...))
+		}
+	}
+	return out
+}
+
 func mockLogBuffer() *action.LogBuffer {
 	ctx := log.IntoContext(context.Background(), logr.Discard())
 	buf := action.NewDebugLogBuffer(ctx)
