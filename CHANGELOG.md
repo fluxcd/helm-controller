@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.7.3
+
+**Release date:** 2026-12-10
+
+This patch release fixes the `Ready` condition after uninstall remediation. A
+failed uninstall remediation did not refresh `Ready`, and when an uninstall
+followed a successful test or remediation the stale conditions could win over
+the newest release, so `Ready` reported the rollback or test reason instead of
+the actual state. Conditions are now ranked by generation first, with priority
+only breaking a generation tie, and uninstall clears the leftover `TestSuccess`
+and `Remediated` conditions like install and upgrade already do. It also fixes a
+panic when `status.helmChart` holds a value that is not a valid object
+reference, by clearing the field and rejecting a nil reference in the access
+check. Helm is updated to v4.3.3, which fixes GHSA-57p9-mwjh-ccg7,
+GHSA-h9jf-x595-f46h and GHSA-93vf-7wpc-3qjq. Note that Helm now rejects a
+`values.schema.json` that `$ref`s an external document: inline the definitions
+in the schema or disable schema validation for install and upgrade.
+
+Fixes:
+- Fix Ready to follow the newest release
+  [#1669](https://github.com/fluxcd/helm-controller/pull/1669)
+- Add missing defer summarize(req) in UninstallRemediation
+  [#1664](https://github.com/fluxcd/helm-controller/pull/1664)
+- Clear an unparsable Helm chart status
+  [#1668](https://github.com/fluxcd/helm-controller/pull/1668)
+
+Improvements:
+- Update Helm to v4.3.3
+  [#1671](https://github.com/fluxcd/helm-controller/pull/1671)
+- Update fluxcd/pkg dependencies
+  [#1673](https://github.com/fluxcd/helm-controller/pull/1673)
+
 ## 1.7.2
 
 **Release date:** 2026-11-20
