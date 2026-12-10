@@ -28,7 +28,7 @@ require (
 	github.com/fluxcd/pkg/http/fetch v0.30.1
 	github.com/fluxcd/pkg/runtime v0.122.0
 	github.com/fluxcd/pkg/spiffe v0.2.0
-	github.com/fluxcd/pkg/ssa v0.83.0
+	github.com/fluxcd/pkg/ssa v0.83.1
 	github.com/fluxcd/pkg/testserver v0.15.0
 	github.com/fluxcd/source-controller/api v1.10.0
 	github.com/go-logr/logr v1.4.4
