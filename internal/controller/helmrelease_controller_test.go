@@ -2378,6 +2378,95 @@ func TestHelmReleaseReconciler_reconcileDelete(t *testing.T) {
 		}).Should(Succeed())
 	})
 
+	t.Run("skips uninstall and removes chart for suspended resource", func(t *testing.T) {
+		g := NewWithT(t)
+
+		ns, err := testEnv.CreateNamespace(context.TODO(), "reconcile-delete-suspended")
+		g.Expect(err).ToNot(HaveOccurred())
+		t.Cleanup(func() {
+			_ = testEnv.Delete(context.TODO(), ns)
+		})
+
+		hc := &sourcev1.HelmChart{
+			Name:      "reconcile-delete-suspended",
+			Namespace: ns.Name,
+			Spec: sourcev1.HelmChartSpec{
+				Chart:   "testdata/test-helmrepo",
+				Version: "0.1.0",
+				SourceRef: sourcev1.LocalHelmChartSourceReference{
+					Kind: sourcev1.HelmRepositoryKind,
+					Name: "reconcile-delete-suspended",
+				},
+			},
+		}
+		g.Expect(testEnv.Create(context.TODO(), hc)).To(Succeed())
+		t.Cleanup(func() {
+			_ = testEnv.Delete(context.TODO(), hc)
+		})
+
+		rls := testutil.BuildRelease(&helmrelease.MockReleaseOptions{
+			Name:      "reconcile-delete-suspended",
+			Namespace: ns.Name,
+			Version:   1,
+			Chart:     testutil.BuildChart(testutil.ChartWithTestHook()),
+			Status:    helmreleasecommon.StatusDeployed,
+		})
+
+		obj := &v2.HelmRelease{
+			Name:              "reconcile-delete-suspended",
+			Namespace:         ns.Name,
+			Finalizers:        []string{v2.HelmReleaseFinalizer, "other-finalizer"},
+			DeletionTimestamp: &metav1.Time{Time: time.Now()},
+			Spec: v2.HelmReleaseSpec{
+				Suspend: true,
+			},
+			Status: v2.HelmReleaseStatus{
+				StorageNamespace: ns.Name,
+				History: v2.Snapshots{
+					release.ObservedToSnapshot(release.ObserveRelease(rls)),
+				},
+				HelmChart: hc.Namespace + "/" + hc.Name,
+			},
+		}
+
+		r := &HelmReleaseReconciler{
+			Client:           testEnv.Client,
+			APIReader:        testEnv.Client,
+			GetClusterConfig: GetTestClusterConfig,
+			Recorder:         events.NewFakeRecorder(32, false),
+		}
+
+		getter, err := r.buildRESTClientGetter(context.TODO(), obj)
+		g.Expect(err).ToNot(HaveOccurred())
+
+		cfg, err := action.NewConfigFactory(getter, action.WithStorage(helmdriver.SecretsDriverName, obj.Status.StorageNamespace))
+		g.Expect(err).ToNot(HaveOccurred())
+
+		store := helmstorage.Init(cfg.Driver)
+		g.Expect(store.Create(rls)).To(Succeed())
+
+		res, err := r.reconcileDelete(context.TODO(), obj)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(res.IsZero()).To(BeTrue())
+		g.Expect(obj.GetFinalizers()).To(ConsistOf("other-finalizer"))
+		g.Expect(obj.Status.HelmChart).To(BeEmpty())
+
+		// Verify Helm release was NOT uninstalled.
+		hist, err := store.History(rls.Name)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(hist).To(HaveLen(1))
+
+		// Verify HelmChart has been removed.
+		g.Eventually(func(g Gomega) {
+			err = testEnv.Get(context.TODO(), client.ObjectKey{
+				Namespace: hc.Namespace,
+				Name:      hc.Name,
+			}, &sourcev1.HelmChart{})
+			g.Expect(err).To(HaveOccurred())
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}).Should(Succeed())
+	})
+
 	t.Run("removes finalizer for suspended resource with DeletionTimestamp", func(t *testing.T) {
 		g := NewWithT(t)
 
