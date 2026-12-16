@@ -465,19 +465,20 @@ func (r *HelmReleaseReconciler) reconcileRelease(ctx context.Context,
 // reconcileDelete deletes the v1.HelmChart of the v2.HelmRelease,
 // and uninstalls the Helm release if the resource has not been suspended.
 func (r *HelmReleaseReconciler) reconcileDelete(ctx context.Context, obj *v2.HelmRelease) (ctrl.Result, error) {
-	// Only uninstall the release and delete the HelmChart resource if the
-	// resource is not suspended.
+	// Only uninstall the release if the resource is not suspended.
 	if !obj.Spec.Suspend {
 		if err := r.reconcileReleaseDeletion(ctx, obj); err != nil {
-			return ctrl.Result{}, err
-		}
-
-		if err := r.reconcileChartTemplate(ctx, obj); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 
 	if !obj.DeletionTimestamp.IsZero() {
+		// Delete any generated chart resource even if the HelmRelease is
+		// suspended so it is not left orphaned after finalizer removal.
+		if err := r.reconcileChartTemplate(ctx, obj); err != nil {
+			return ctrl.Result{}, err
+		}
+
 		// Remove our finalizer from the list.
 		controllerutil.RemoveFinalizer(obj, v2.HelmReleaseFinalizer)
 

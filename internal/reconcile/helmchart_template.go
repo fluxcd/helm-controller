@@ -184,7 +184,7 @@ func (r *HelmChartTemplate) Reconcile(ctx context.Context, req *Request) error {
 // reconcileDelete handles the garbage collection of the current chart
 // referenced in the Status object of the given HelmRelease.
 func (r *HelmChartTemplate) reconcileDelete(ctx context.Context, obj *v2.HelmRelease) error {
-	if !obj.Spec.Suspend && obj.Status.HasChart() {
+	if (!obj.Spec.Suspend || !obj.DeletionTimestamp.IsZero()) && obj.Status.HasChart() {
 		ref := obj.Status.GetHelmChartReference()
 		if ref == nil {
 			// status.helmChart is set but is not <namespace>/<name> or
