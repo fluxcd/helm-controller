@@ -579,7 +579,42 @@ func TestHelmChartTemplate_reconcileDelete(t *testing.T) {
 		g.Expect(obj.Status.HelmChart).To(BeEmpty())
 	})
 
-	t.Run("Spec.Suspend is respected", func(t *testing.T) {
+	t.Run("Spec.Suspend is respected when not being deleted", func(t *testing.T) {
+		g := NewWithT(t)
+
+		builder := fake.NewClientBuilder().
+			WithScheme(NewTestScheme()).
+			WithObjects(&sourcev1.HelmChart{
+				Namespace: "default",
+				Name:      "chart",
+			})
+
+		r := &HelmChartTemplate{
+			client:        builder.Build(),
+			eventRecorder: events.NewFakeRecorder(32, false),
+		}
+
+		obj := &v2.HelmRelease{
+			Name:      "release",
+			Namespace: "default",
+			Spec: v2.HelmReleaseSpec{
+				Suspend: true,
+			},
+			Status: v2.HelmReleaseStatus{
+				HelmChart: "default/chart",
+			},
+		}
+		err := r.reconcileDelete(context.TODO(), obj)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(obj.Status.HelmChart).ToNot(BeEmpty())
+
+		g.Consistently(func(g Gomega) {
+			err = r.client.Get(context.TODO(), types.NamespacedName{Namespace: "default", Name: "chart"}, &sourcev1.HelmChart{})
+			g.Expect(err).ToNot(HaveOccurred())
+		}).Should(Succeed())
+	})
+
+	t.Run("Status.HelmChart is deleted when suspended resource is being deleted", func(t *testing.T) {
 		g := NewWithT(t)
 
 		builder := fake.NewClientBuilder().
@@ -611,12 +646,11 @@ func TestHelmChartTemplate_reconcileDelete(t *testing.T) {
 		}
 		err := r.reconcileDelete(context.TODO(), obj)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(obj.Status.HelmChart).ToNot(BeEmpty())
+		g.Expect(obj.Status.HelmChart).To(BeEmpty())
 
-		g.Consistently(func(g Gomega) {
-			err = r.client.Get(context.TODO(), types.NamespacedName{Namespace: "default", Name: "chart"}, &sourcev1.HelmChart{})
-			g.Expect(err).ToNot(HaveOccurred())
-		}).Should(Succeed())
+		err = r.client.Get(context.TODO(), types.NamespacedName{Namespace: "default", Name: "chart"}, &sourcev1.HelmChart{})
+		g.Expect(err).To(HaveOccurred())
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})
 
 	t.Run("cross namespace allow is respected", func(t *testing.T) {
@@ -1186,7 +1220,43 @@ func TestHelmChartTemplate_reconcileDelete_OCIRepository(t *testing.T) {
 		g.Expect(obj.Status.HelmChart).To(BeEmpty())
 	})
 
-	t.Run("Spec.Suspend is respected", func(t *testing.T) {
+	t.Run("Spec.Suspend is respected when not being deleted", func(t *testing.T) {
+		g := NewWithT(t)
+
+		builder := fake.NewClientBuilder().
+			WithScheme(NewTestScheme()).
+			WithObjects(&sourcev1.OCIRepository{
+				Namespace: "default",
+				Name:      "chart",
+			})
+
+		recorder := events.NewFakeRecorder(32, false)
+		r := &HelmChartTemplate{
+			client:        builder.Build(),
+			eventRecorder: recorder,
+		}
+
+		obj := &v2.HelmRelease{
+			Name:      "release",
+			Namespace: "default",
+			Spec: v2.HelmReleaseSpec{
+				Suspend: true,
+			},
+			Status: v2.HelmReleaseStatus{
+				HelmChart: fmt.Sprintf("%s/default/chart", sourcev1.OCIRepositoryKind),
+			},
+		}
+		err := r.reconcileDelete(context.TODO(), obj)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(obj.Status.HelmChart).ToNot(BeEmpty())
+
+		g.Consistently(func(g Gomega) {
+			err = r.client.Get(context.TODO(), types.NamespacedName{Namespace: "default", Name: "chart"}, &sourcev1.OCIRepository{})
+			g.Expect(err).ToNot(HaveOccurred())
+		}).Should(Succeed())
+	})
+
+	t.Run("Status.OCIRepository is deleted when suspended resource is being deleted", func(t *testing.T) {
 		g := NewWithT(t)
 
 		builder := fake.NewClientBuilder().
@@ -1219,12 +1289,11 @@ func TestHelmChartTemplate_reconcileDelete_OCIRepository(t *testing.T) {
 		}
 		err := r.reconcileDelete(context.TODO(), obj)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(obj.Status.HelmChart).ToNot(BeEmpty())
+		g.Expect(obj.Status.HelmChart).To(BeEmpty())
 
-		g.Consistently(func(g Gomega) {
-			err = r.client.Get(context.TODO(), types.NamespacedName{Namespace: "default", Name: "chart"}, &sourcev1.OCIRepository{})
-			g.Expect(err).ToNot(HaveOccurred())
-		}).Should(Succeed())
+		err = r.client.Get(context.TODO(), types.NamespacedName{Namespace: "default", Name: "chart"}, &sourcev1.OCIRepository{})
+		g.Expect(err).To(HaveOccurred())
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})
 
 	t.Run("cross namespace allow is respected", func(t *testing.T) {
