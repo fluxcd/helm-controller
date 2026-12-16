@@ -476,7 +476,14 @@ func (r *HelmReleaseReconciler) reconcileDelete(ctx context.Context, obj *v2.Hel
 		// Delete any generated chart resource even if the HelmRelease is
 		// suspended so it is not left orphaned after finalizer removal.
 		if err := r.reconcileChartTemplate(ctx, obj); err != nil {
-			return ctrl.Result{}, err
+			if !obj.Spec.Suspend {
+				return ctrl.Result{}, err
+			}
+			// For a suspended HelmRelease the chart deletion is best-effort:
+			// suspending must remain a way to delete the object without
+			// getting stuck on a failure that a retry cannot fix.
+			r.Eventf(obj, nil, corev1.EventTypeWarning, "ChartDeletionFailed", v2.ActionReconcile.String(),
+				"failed to delete chart of suspended HelmRelease: %s", err.Error())
 		}
 
 		// Remove our finalizer from the list.

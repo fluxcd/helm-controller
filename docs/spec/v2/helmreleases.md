@@ -1357,6 +1357,11 @@ HelmRelease, and changes to the resource or the Helm chart will not result in
 a new Helm release. When the field is set to `false` or removed, it will
 resume.
 
+When a suspended HelmRelease is deleted, the controller does not uninstall
+the Helm release, but it does delete the HelmChart or OCIRepository it
+generated from `.spec.chart`. If that deletion fails, the controller emits
+a warning event and removes its finalizer anyway.
+
 ## Working with HelmReleases
 
 ### Recommended settings
