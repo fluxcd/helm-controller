@@ -248,6 +248,14 @@ func (r *HelmReleaseReconciler) reconcileRelease(ctx context.Context,
 		log.Info(fmt.Sprintf("checking %d dependencies", c))
 
 		if err := r.checkDependencies(ctx, obj); err != nil {
+			if acl.IsAccessDenied(err) {
+				conditions.MarkStalled(obj, aclv1.AccessDeniedReason, "%s", err)
+				conditions.MarkFalse(obj, meta.ReadyCondition, aclv1.AccessDeniedReason, "%s", err)
+				conditions.Delete(obj, meta.ReconcilingCondition)
+				r.Eventf(obj, nil, corev1.EventTypeWarning, aclv1.AccessDeniedReason, v2.ActionCheckDependencies.String(), "%s", err.Error())
+				return ctrl.Result{}, reconcile.TerminalError(err)
+			}
+
 			// Check if this is a terminal error that should not trigger retries
 			if errors.Is(err, reconcile.TerminalError(nil)) {
 				errMsg := fmt.Sprintf("%s: %v", terminalErrorMessage, err)
@@ -647,6 +655,10 @@ func (r *HelmReleaseReconciler) checkDependencies(ctx context.Context, obj *v2.H
 		}
 		if depName.Namespace == "" {
 			depName.Namespace = obj.GetNamespace()
+		}
+		if !intacl.AllowCrossNamespaceRef && depName.Namespace != obj.GetNamespace() {
+			return acl.AccessDeniedError(fmt.Sprintf(
+				"cross-namespace references are not allowed: cannot access dependency '%s'", depName))
 		}
 
 		// Check if the dependency exists by querying

@@ -49,6 +49,7 @@ import (
 	"github.com/fluxcd/pkg/apis/kustomize"
 	"github.com/fluxcd/pkg/apis/meta"
 	"github.com/fluxcd/pkg/chartutil"
+	runtimeacl "github.com/fluxcd/pkg/runtime/acl"
 	"github.com/fluxcd/pkg/runtime/conditions"
 	"github.com/fluxcd/pkg/runtime/events"
 	"github.com/fluxcd/pkg/runtime/patch"
@@ -3012,6 +3013,10 @@ func TestHelmReleaseReconciler_reconcileUninstall(t *testing.T) {
 }
 
 func TestHelmReleaseReconciler_checkDependencies(t *testing.T) {
+	curAllow := intacl.AllowCrossNamespaceRef
+	intacl.AllowCrossNamespaceRef = true
+	t.Cleanup(func() { intacl.AllowCrossNamespaceRef = curAllow })
+
 	tests := []struct {
 		name    string
 		obj     *v2.HelmRelease
@@ -3342,6 +3347,104 @@ dep.metadata.generation == dep.status.observedGeneration
 
 			err := r.checkDependencies(context.TODO(), tt.obj)
 			tt.expect(g, err)
+		})
+	}
+}
+
+func TestHelmReleaseReconciler_checkDependencies_crossNamespaceRefs(t *testing.T) {
+	readyDependency := func(namespace string) *v2.HelmRelease {
+		return &v2.HelmRelease{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "dependency",
+				Namespace:  namespace,
+				Generation: 1,
+			},
+			Spec: v2.HelmReleaseSpec{
+				Values: &apiextensionsv1.JSON{Raw: []byte(`{"password":"secret"}`)},
+			},
+			Status: v2.HelmReleaseStatus{
+				ObservedGeneration: 1,
+				Conditions: []metav1.Condition{
+					{Type: meta.ReadyCondition, Status: metav1.ConditionTrue},
+				},
+			},
+		}
+	}
+	dependant := func(depNamespace string) *v2.HelmRelease {
+		return &v2.HelmRelease{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "dependant",
+				Namespace: "tenant-a",
+			},
+			Spec: v2.HelmReleaseSpec{
+				DependsOn: []v2.DependencyReference{
+					{
+						Name:      "dependency",
+						Namespace: depNamespace,
+						ReadyExpr: "dep.spec.values.password == 'secret'",
+					},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name             string
+		allowCrossNS     bool
+		obj              *v2.HelmRelease
+		dependency       *v2.HelmRelease
+		wantAccessDenied bool
+	}{
+		{
+			name:             "cross-namespace dependency is denied when cross-namespace refs are disallowed",
+			obj:              dependant("tenant-b"),
+			dependency:       readyDependency("tenant-b"),
+			wantAccessDenied: true,
+		},
+		{
+			name:       "same-namespace dependency is allowed when cross-namespace refs are disallowed",
+			obj:        dependant(""),
+			dependency: readyDependency("tenant-a"),
+		},
+		{
+			name:         "cross-namespace dependency is allowed when cross-namespace refs are allowed",
+			allowCrossNS: true,
+			obj:          dependant("tenant-b"),
+			dependency:   readyDependency("tenant-b"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			curAllow := intacl.AllowCrossNamespaceRef
+			intacl.AllowCrossNamespaceRef = tt.allowCrossNS
+			t.Cleanup(func() { intacl.AllowCrossNamespaceRef = curAllow })
+
+			var reads int
+			c := fake.NewClientBuilder().
+				WithScheme(NewTestScheme()).
+				WithObjects(tt.dependency).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						reads++
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+			r := &HelmReleaseReconciler{
+				Client:    c,
+				APIReader: c,
+			}
+
+			err := r.checkDependencies(context.TODO(), tt.obj)
+			if tt.wantAccessDenied {
+				g.Expect(runtimeacl.IsAccessDenied(err)).To(BeTrue(), "expected an access denied error, got %v", err)
+				g.Expect(reads).To(BeZero(), "the dependency must not be read")
+				return
+			}
+			g.Expect(err).ToNot(HaveOccurred())
 		})
 	}
 }
