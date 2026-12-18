@@ -461,6 +461,10 @@ the workloads defined in a HelmRelease are released. For example, before
 installing objects of a certain Custom Resource kind, the Custom Resource
 Defintions and the related controller must exist in the cluster.
 
+**Note:** On multi-tenant clusters, platform admins can disable cross-namespace
+references with the `--no-cross-namespace-refs=true` flag. When this flag is
+set, the HelmRelease can only depend on HelmReleases in the same namespace.
+
 ```yaml
 ---
 apiVersion: helm.toolkit.fluxcd.io/v2
