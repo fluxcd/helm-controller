@@ -109,7 +109,7 @@ SPIRE_OIDC_IMAGE="${SPIRE_OIDC_IMAGE:-ghcr.io/spiffe/oidc-discovery-provider:1.1
 SPIRE_CLUSTER="${CLUSTER}"
 SPIRE_OIDC_ISSUER="http://${CLUSTER}-control-plane:8082"
 SPIRE_JWT_ISSUER="https://${CLUSTER}-control-plane:${SPIFFE_OIDC_PORT}"
-SPIRE_BROKER_ENDPOINT="dns:///spire-broker.spire:8443"
+SPIRE_BROKER_ENDPOINT="tcp://spire-broker.spire:8443"
 SPIRE_BROKER_ID="spiffe://${SPIRE_TRUST_DOMAIN}/spire/agent/k8s_psat/broker-cluster/"
 BROKER_SA="$(kubectl -n "${NS}" get deploy "${CONTROLLER}" -o jsonpath='{.spec.template.spec.serviceAccountName}')"
 [ -n "${BROKER_SA}" ] || BROKER_SA=default
