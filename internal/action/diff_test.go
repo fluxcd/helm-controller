@@ -31,12 +31,17 @@ import (
 	helmaction "helm.sh/helm/v4/pkg/action"
 	helmrelease "helm.sh/helm/v4/pkg/release/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	apierrutil "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/fluxcd/pkg/apis/kustomize"
@@ -940,4 +945,420 @@ func namespacedUnstructured(obj *unstructured.Unstructured, namespace string) *u
 	obj.SetNamespace(namespace)
 	_ = ssanormalize.Unstructured(obj)
 	return obj
+}
+
+func TestDiffObjects_IgnorePathsDryRun(t *testing.T) {
+	const testOwner = "helm-controller"
+
+	newConfigMap := func(name, namespace string, data map[string]any, rv string) *unstructured.Unstructured {
+		obj := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata": map[string]any{
+					"name":      name,
+					"namespace": namespace,
+				},
+				"data": data,
+			},
+		}
+		if rv != "" {
+			obj.SetResourceVersion(rv)
+		}
+		return obj
+	}
+
+	// simulateDryRunPatch mimics a Kubernetes API server SSA dry-run Patch,
+	// optionally running a validating webhook check on the submitted object.
+	newDryRunClient := func(liveObjs []*unstructured.Unstructured, validate func(submitted *unstructured.Unstructured) error, recorded *[]*unstructured.Unstructured) client.Client {
+		builder := fake.NewClientBuilder()
+		for _, o := range liveObjs {
+			builder = builder.WithObjects(o.DeepCopy())
+		}
+		return builder.WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				u := obj.(*unstructured.Unstructured)
+				if recorded != nil {
+					*recorded = append(*recorded, u.DeepCopy())
+				}
+				if validate != nil {
+					if err := validate(u); err != nil {
+						return err
+					}
+				}
+				existing := &unstructured.Unstructured{}
+				existing.SetGroupVersionKind(u.GroupVersionKind())
+				if err := c.Get(ctx, client.ObjectKeyFromObject(u), existing); err != nil {
+					if apierrors.IsNotFound(err) {
+						return nil
+					}
+					return err
+				}
+				u.SetResourceVersion(existing.GetResourceVersion())
+				return nil
+			},
+		}).Build()
+	}
+
+	t.Run("keeps live value for ignored path in dry-run and avoids webhook rejection", func(t *testing.T) {
+		g := NewWithT(t)
+
+		live := newConfigMap("cluster-cfg", "default", map[string]any{
+			"size":  "10Gi",
+			"other": "old",
+		}, "1")
+		desired := newConfigMap("cluster-cfg", "default", map[string]any{
+			"size":  "5Gi",
+			"other": "new",
+		}, "")
+
+		var recorded []*unstructured.Unstructured
+		c := newDryRunClient(
+			[]*unstructured.Unstructured{live},
+			func(submitted *unstructured.Unstructured) error {
+				size, _, _ := unstructured.NestedString(submitted.Object, "data", "size")
+				if size == "5Gi" {
+					return apierrors.NewInvalid(
+						schema.GroupKind{Kind: "ConfigMap"},
+						submitted.GetName(),
+						field.ErrorList{field.Invalid(field.NewPath("data", "size"), size, "shrinking size is forbidden")},
+					)
+				}
+				return nil
+			},
+			&recorded,
+		)
+
+		rules := jsondiff.IgnoreRules{{Paths: []string{"/data/size"}}}
+		set, err := diffObjects(context.Background(), c, []*unstructured.Unstructured{desired}, testOwner, rules)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(set).To(HaveLen(1))
+		g.Expect(set[0].Type).To(Equal(jsondiff.DiffTypeUpdate))
+		wantPatch := extjsondiff.Patch{
+			{
+				Type:     extjsondiff.OperationReplace,
+				Path:     "/data/other",
+				OldValue: "old",
+				Value:    "new",
+			},
+		}
+		if diff := cmp.Diff(wantPatch, set[0].Patch, cmpopts.IgnoreUnexported(extjsondiff.Operation{})); diff != "" {
+			t.Fatalf("Patch mismatch (-want +got):\n%s", diff)
+		}
+
+		// Original desired object must remain untouched.
+		desiredObj := set[0].DesiredObject.(*unstructured.Unstructured)
+		desiredSize, _, _ := unstructured.NestedString(desiredObj.Object, "data", "size")
+		g.Expect(desiredSize).To(Equal("5Gi"))
+
+		// Object sent to dry-run Patch must carry the live value.
+		g.Expect(recorded).To(HaveLen(1))
+		submittedSize, _, _ := unstructured.NestedString(recorded[0].Object, "data", "size")
+		g.Expect(submittedSize).To(Equal("10Gi"))
+	})
+
+	t.Run("removes ignored path absent from live object", func(t *testing.T) {
+		g := NewWithT(t)
+
+		live := newConfigMap("cluster-cfg", "default", map[string]any{
+			"other": "old",
+		}, "1")
+		desired := newConfigMap("cluster-cfg", "default", map[string]any{
+			"extra": "disallowed",
+			"other": "new",
+		}, "")
+
+		var recorded []*unstructured.Unstructured
+		c := newDryRunClient([]*unstructured.Unstructured{live}, nil, &recorded)
+
+		rules := jsondiff.IgnoreRules{{Paths: []string{"/data/extra"}}}
+		set, err := diffObjects(context.Background(), c, []*unstructured.Unstructured{desired}, testOwner, rules)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(set).To(HaveLen(1))
+		g.Expect(set[0].Type).To(Equal(jsondiff.DiffTypeUpdate))
+		g.Expect(recorded).To(HaveLen(1))
+		_, found, _ := unstructured.NestedString(recorded[0].Object, "data", "extra")
+		g.Expect(found).To(BeFalse())
+	})
+
+	t.Run("adopts ignored path present in live object when absent from desired", func(t *testing.T) {
+		g := NewWithT(t)
+
+		live := newConfigMap("cluster-cfg", "default", map[string]any{
+			"liveOnly": "keep",
+			"other":    "same",
+		}, "1")
+		desired := newConfigMap("cluster-cfg", "default", map[string]any{
+			"other": "same",
+		}, "")
+
+		var recorded []*unstructured.Unstructured
+		c := newDryRunClient([]*unstructured.Unstructured{live}, nil, &recorded)
+
+		rules := jsondiff.IgnoreRules{{Paths: []string{"/data/liveOnly"}}}
+		set, err := diffObjects(context.Background(), c, []*unstructured.Unstructured{desired}, testOwner, rules)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(set).To(HaveLen(1))
+		g.Expect(set[0].Type).To(Equal(jsondiff.DiffTypeNone))
+		g.Expect(recorded).To(HaveLen(1))
+		val, found, _ := unstructured.NestedString(recorded[0].Object, "data", "liveOnly")
+		g.Expect(found).To(BeTrue())
+		g.Expect(val).To(Equal("keep"))
+	})
+
+	t.Run("leaves non-existent resource untouched for dry-run", func(t *testing.T) {
+		g := NewWithT(t)
+
+		desired := newConfigMap("new-cfg", "default", map[string]any{
+			"size": "5Gi",
+		}, "")
+
+		var recorded []*unstructured.Unstructured
+		c := newDryRunClient(nil, nil, &recorded)
+
+		rules := jsondiff.IgnoreRules{{Paths: []string{"/data/size"}}}
+		set, err := diffObjects(context.Background(), c, []*unstructured.Unstructured{desired}, testOwner, rules)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(set).To(HaveLen(1))
+		g.Expect(set[0].Type).To(Equal(jsondiff.DiffTypeCreate))
+		g.Expect(recorded).To(HaveLen(1))
+		val, _, _ := unstructured.NestedString(recorded[0].Object, "data", "size")
+		g.Expect(val).To(Equal("5Gi"))
+	})
+
+	t.Run("IgnorePathRoot skips dry-run", func(t *testing.T) {
+		g := NewWithT(t)
+
+		desired := newConfigMap("ignored-cfg", "default", map[string]any{"size": "5Gi"}, "")
+		var recorded []*unstructured.Unstructured
+		c := newDryRunClient(nil, nil, &recorded)
+
+		rules := jsondiff.IgnoreRules{{Paths: []string{jsondiff.IgnorePathRoot}}}
+		set, err := diffObjects(context.Background(), c, []*unstructured.Unstructured{desired}, testOwner, rules)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(set).To(HaveLen(1))
+		g.Expect(set[0].Type).To(Equal(jsondiff.DiffTypeExclude))
+		g.Expect(recorded).To(BeEmpty())
+	})
+
+	t.Run("selector scopes dry-run live-value alignment", func(t *testing.T) {
+		g := NewWithT(t)
+
+		liveA := newConfigMap("cm-a", "default", map[string]any{"size": "10Gi"}, "1")
+		liveB := newConfigMap("cm-b", "default", map[string]any{"size": "10Gi"}, "1")
+		desiredA := newConfigMap("cm-a", "default", map[string]any{"size": "5Gi"}, "")
+		desiredB := newConfigMap("cm-b", "default", map[string]any{"size": "5Gi"}, "")
+
+		var recorded []*unstructured.Unstructured
+		c := newDryRunClient([]*unstructured.Unstructured{liveA, liveB}, nil, &recorded)
+
+		rules := jsondiff.IgnoreRules{{
+			Selector: &jsondiff.Selector{Name: "cm-a"},
+			Paths:    []string{"/data/size"},
+		}}
+		set, err := diffObjects(context.Background(), c, []*unstructured.Unstructured{desiredA, desiredB}, testOwner, rules)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(set).To(HaveLen(2))
+		g.Expect(set[0].Type).To(Equal(jsondiff.DiffTypeNone))
+		g.Expect(set[1].Type).To(Equal(jsondiff.DiffTypeUpdate))
+
+		g.Expect(recorded).To(HaveLen(2))
+		sizeA, _, _ := unstructured.NestedString(recorded[0].Object, "data", "size")
+		sizeB, _, _ := unstructured.NestedString(recorded[1].Object, "data", "size")
+		g.Expect(sizeA).To(Equal("10Gi"))
+		g.Expect(sizeB).To(Equal("5Gi"))
+	})
+
+	t.Run("returns error on invalid JSON pointer while preserving graceful diffs", func(t *testing.T) {
+		g := NewWithT(t)
+
+		liveBad := newConfigMap("bad-cfg", "default", map[string]any{"size": "10Gi"}, "1")
+		liveGood := newConfigMap("good-cfg", "default", map[string]any{"other": "old"}, "1")
+		desiredBad := newConfigMap("bad-cfg", "default", map[string]any{"size": "5Gi"}, "")
+		desiredGood := newConfigMap("good-cfg", "default", map[string]any{"other": "new"}, "")
+
+		c := newDryRunClient([]*unstructured.Unstructured{liveBad, liveGood}, nil, nil)
+
+		rules := jsondiff.IgnoreRules{{
+			Selector: &jsondiff.Selector{Name: "bad-cfg"},
+			Paths:    []string{"invalid-pointer"},
+		}}
+		set, err := diffObjects(context.Background(), c, []*unstructured.Unstructured{desiredBad, desiredGood}, testOwner, rules)
+		g.Expect(err).To(HaveOccurred())
+		g.Expect(set).To(HaveLen(1))
+		g.Expect(set[0].GetName()).To(Equal("good-cfg"))
+		g.Expect(set[0].Type).To(Equal(jsondiff.DiffTypeUpdate))
+	})
+
+	t.Run("removes multiple array indices without index-shift corruption", func(t *testing.T) {
+		g := NewWithT(t)
+
+		live := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata": map[string]any{
+					"name":            "array-cfg",
+					"namespace":       "default",
+					"resourceVersion": "1",
+				},
+				"spec": map[string]any{
+					"containers": []any{},
+				},
+			},
+		}
+		desired := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata": map[string]any{
+					"name":      "array-cfg",
+					"namespace": "default",
+				},
+				"spec": map[string]any{
+					"containers": []any{
+						map[string]any{"name": "c0"},
+						map[string]any{"name": "c1"},
+						map[string]any{"name": "c2"},
+					},
+				},
+			},
+		}
+
+		var recorded []*unstructured.Unstructured
+		c := newDryRunClient([]*unstructured.Unstructured{live}, nil, &recorded)
+
+		rules := jsondiff.IgnoreRules{{Paths: []string{"/spec/containers/0", "/spec/containers/1"}}}
+		_, err := diffObjects(context.Background(), c, []*unstructured.Unstructured{desired}, testOwner, rules)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(recorded).To(HaveLen(1))
+		containers, found, _ := unstructured.NestedSlice(recorded[0].Object, "spec", "containers")
+		g.Expect(found).To(BeTrue())
+		g.Expect(containers).To(Equal([]any{map[string]any{"name": "c2"}}))
+	})
+
+	t.Run("aligns Secret stringData when ignore rule targets /data/<key>", func(t *testing.T) {
+		g := NewWithT(t)
+
+		liveSecret := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Secret",
+				"metadata": map[string]any{
+					"name":            "app-secret",
+					"namespace":       "default",
+					"resourceVersion": "1",
+				},
+				"data": map[string]any{
+					"ignored": "bGl2ZQ==",
+					"other":   "b2xk",
+				},
+			},
+		}
+		desiredSecret := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Secret",
+				"metadata": map[string]any{
+					"name":      "app-secret",
+					"namespace": "default",
+				},
+				"stringData": map[string]any{
+					"ignored": "disallowed",
+					"other":   "new",
+				},
+			},
+		}
+
+		var recorded []*unstructured.Unstructured
+		c := newDryRunClient(
+			[]*unstructured.Unstructured{liveSecret},
+			func(submitted *unstructured.Unstructured) error {
+				if _, has, _ := unstructured.NestedString(submitted.Object, "stringData", "ignored"); has {
+					return apierrors.NewInvalid(
+						schema.GroupKind{Kind: "Secret"},
+						submitted.GetName(),
+						field.ErrorList{field.Invalid(field.NewPath("stringData", "ignored"), "disallowed", "cannot overwrite ignored secret key")},
+					)
+				}
+				return nil
+			},
+			&recorded,
+		)
+
+		rules := jsondiff.IgnoreRules{{Paths: []string{"/data/ignored"}}}
+		_, err := diffObjects(context.Background(), c, []*unstructured.Unstructured{desiredSecret}, testOwner, rules)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(recorded).To(HaveLen(1))
+		val, found, _ := unstructured.NestedString(recorded[0].Object, "data", "ignored")
+		g.Expect(found).To(BeTrue())
+		g.Expect(val).To(Equal("bGl2ZQ=="))
+		_, hasStringDataIgnored, _ := unstructured.NestedString(recorded[0].Object, "stringData", "ignored")
+		g.Expect(hasStringDataIgnored).To(BeFalse())
+	})
+}
+
+func BenchmarkDiffObjects_IgnorePathsDryRun(b *testing.B) {
+	live := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":            "bench-cfg",
+				"namespace":       "default",
+				"resourceVersion": "1",
+			},
+			"data": map[string]any{
+				"size":  "10Gi",
+				"other": "old",
+			},
+		},
+	}
+	desired := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":      "bench-cfg",
+				"namespace": "default",
+			},
+			"data": map[string]any{
+				"size":  "5Gi",
+				"other": "new",
+			},
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithObjects(live.DeepCopy()).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				u := obj.(*unstructured.Unstructured)
+				u.SetResourceVersion("1")
+				return nil
+			},
+		}).
+		Build()
+
+	rules := jsondiff.IgnoreRules{{Paths: []string{"/data/size"}}}
+	objects := []*unstructured.Unstructured{desired}
+	ctx := context.Background()
+
+	b.Run("with_ignore_rules", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := diffObjects(ctx, c, objects, "helm-controller", rules); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("without_ignore_rules", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := diffObjects(ctx, c, objects, "helm-controller", nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
