@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	helmaction "helm.sh/helm/v4/pkg/action"
@@ -29,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	apierrutil "k8s.io/apimachinery/pkg/util/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -111,14 +114,6 @@ func Diff(ctx context.Context, config *helmaction.Configuration, rls *helmreleas
 		}
 	}
 
-	// Base configuration for the diffing of the object.
-	diffOpts := []jsondiff.ListOption{
-		jsondiff.FieldOwner(fieldOwner),
-		jsondiff.ExclusionSelector{v2.DriftDetectionMetadataKey: v2.DriftDetectionDisabledValue},
-		jsondiff.Rationalize(true),
-		jsondiff.Graceful(true),
-	}
-
 	// Add ignore rules to the diffing configuration.
 	var ignoreRules jsondiff.IgnoreRules
 	for _, rule := range ignore {
@@ -138,16 +133,329 @@ func Diff(ctx context.Context, config *helmaction.Configuration, rls *helmreleas
 		}
 		ignoreRules = append(ignoreRules, r)
 	}
-	if len(ignoreRules) > 0 {
-		diffOpts = append(diffOpts, ignoreRules)
-	}
 
 	// Actually diff the objects.
-	set, err := jsondiff.UnstructuredList(ctx, c, objects, diffOpts...)
+	set, err := diffObjects(ctx, c, objects, fieldOwner, ignoreRules)
 	if err != nil {
 		errs = append(errs, err)
 	}
 	return set, apierrutil.Reduce(apierrutil.Flatten(apierrutil.NewAggregate(errs)))
+}
+
+// diffObjects runs jsondiff.UnstructuredList for the given objects, ensuring
+// that any ignored paths keep their live cluster values in the objects sent
+// for the server-side dry-run so ignored fields cannot trigger admission
+// rejections.
+func diffObjects(
+	ctx context.Context,
+	c client.Client,
+	objects []*unstructured.Unstructured,
+	fieldOwner string,
+	ignoreRules jsondiff.IgnoreRules,
+) (jsondiff.DiffSet, error) {
+	diffOpts := []jsondiff.ListOption{
+		jsondiff.FieldOwner(fieldOwner),
+		jsondiff.ExclusionSelector{v2.DriftDetectionMetadataKey: v2.DriftDetectionDisabledValue},
+		jsondiff.Rationalize(true),
+		jsondiff.Graceful(true),
+	}
+
+	dryRunObjects := objects
+	var origByDryRun map[*unstructured.Unstructured]*unstructured.Unstructured
+	var errs []error
+	if len(ignoreRules) > 0 {
+		diffOpts = append(diffOpts, ignoreRules)
+
+		var prepErrs []error
+		var err error
+		dryRunObjects, origByDryRun, prepErrs, err = prepareDryRunObjects(ctx, c, objects, ignoreRules)
+		if err != nil {
+			return nil, err
+		}
+		errs = append(errs, prepErrs...)
+	}
+
+	set, err := jsondiff.UnstructuredList(ctx, c, dryRunObjects, diffOpts...)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for _, d := range set {
+		if u, ok := d.DesiredObject.(*unstructured.Unstructured); ok {
+			if orig, ok := origByDryRun[u]; ok {
+				d.DesiredObject = orig
+			}
+		}
+	}
+	return set, apierrutil.Reduce(apierrutil.NewAggregate(errs))
+}
+
+type compiledIgnoreRule struct {
+	selector *jsondiff.SelectorRegex
+	paths    []string
+}
+
+// prepareDryRunObjects aligns ignored JSON pointer paths on existing cluster
+// resources with their live values so server-side dry-run patches do not fail
+// validation or admission checks on ignored fields. Per-object errors are
+// returned separately so graceful diffing can continue for other resources.
+func prepareDryRunObjects(
+	ctx context.Context,
+	c client.Client,
+	objects []*unstructured.Unstructured,
+	ignoreRules jsondiff.IgnoreRules,
+) ([]*unstructured.Unstructured, map[*unstructured.Unstructured]*unstructured.Unstructured, []error, error) {
+	compiled := make([]compiledIgnoreRule, 0, len(ignoreRules))
+	for _, rule := range ignoreRules {
+		sr, err := jsondiff.NewSelectorRegex(rule.Selector)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to create ignore rule selector: %w", err)
+		}
+		compiled = append(compiled, compiledIgnoreRule{
+			selector: sr,
+			paths:    rule.Paths,
+		})
+	}
+
+	exclusion := map[string]string{v2.DriftDetectionMetadataKey: v2.DriftDetectionDisabledValue}
+	dryRunObjects := make([]*unstructured.Unstructured, 0, len(objects))
+	origByDryRun := make(map[*unstructured.Unstructured]*unstructured.Unstructured)
+	var errs []error
+
+	for _, obj := range objects {
+		if ssautil.AnyInMetadata(obj, exclusion) {
+			dryRunObjects = append(dryRunObjects, obj)
+			continue
+		}
+
+		var ignorePaths []string
+		for _, rule := range compiled {
+			if rule.selector.MatchUnstructured(obj) {
+				ignorePaths = append(ignorePaths, rule.paths...)
+			}
+		}
+
+		if len(ignorePaths) == 0 || slices.Contains(ignorePaths, jsondiff.IgnorePathRoot) {
+			dryRunObjects = append(dryRunObjects, obj)
+			continue
+		}
+
+		existingObj := &unstructured.Unstructured{}
+		existingObj.SetGroupVersionKind(obj.GroupVersionKind())
+		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), existingObj); err != nil {
+			// New resources or transient lookup errors are left for
+			// jsondiff.UnstructuredList to handle.
+			dryRunObjects = append(dryRunObjects, obj)
+			continue
+		}
+
+		dryRunObj := obj.DeepCopy()
+		if err := applyIgnorePathsToDryRunObject(dryRunObj, existingObj, ignorePaths); err != nil {
+			errs = append(errs, fmt.Errorf("failed to apply ignore paths to dry-run object %s: %w", diff.ResourceName(obj), err))
+			continue
+		}
+		dryRunObjects = append(dryRunObjects, dryRunObj)
+		origByDryRun[dryRunObj] = obj
+	}
+
+	return dryRunObjects, origByDryRun, errs, nil
+}
+
+// applyIgnorePathsToDryRunObject updates dryRunObj in-place so that each
+// ignored JSON pointer path matches existingObj (replacing with the live
+// value, adding if present in existingObj under an existing map parent, or
+// removing if absent in existingObj).
+func applyIgnorePathsToDryRunObject(dryRunObj, existingObj *unstructured.Unstructured, ignorePaths []string) error {
+	seen := make(map[string]struct{}, len(ignorePaths))
+	var toReplace []struct {
+		tokens []string
+		value  any
+	}
+	var toRemove [][]string
+
+	gvk := dryRunObj.GroupVersionKind()
+	isSecret := gvk.Group == "" && gvk.Kind == "Secret"
+
+	for _, p := range ignorePaths {
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+
+		tokens, err := parseJSONPointer(p)
+		if err != nil {
+			return err
+		}
+		if len(tokens) == 0 {
+			continue
+		}
+
+		liveVal, liveFound := lookupJSONTokens(existingObj.Object, tokens)
+
+		// For Secrets, manifests may define stringData while ignore rules
+		// target /data/<key>. Align by clearing stringData.<key> and copying
+		// any live /data/<key> value into /data.
+		if isSecret && len(tokens) == 2 && tokens[0] == "data" {
+			if stringData, ok := dryRunObj.Object["stringData"].(map[string]any); ok {
+				delete(stringData, tokens[1])
+				if len(stringData) == 0 {
+					delete(dryRunObj.Object, "stringData")
+				}
+			}
+			if liveFound {
+				if _, hasData := dryRunObj.Object["data"].(map[string]any); !hasData {
+					dryRunObj.Object["data"] = map[string]any{}
+				}
+				toReplace = append(toReplace, struct {
+					tokens []string
+					value  any
+				}{tokens: tokens, value: runtime.DeepCopyJSONValue(liveVal)})
+				continue
+			}
+		}
+
+		_, desiredFound := lookupJSONTokens(dryRunObj.Object, tokens)
+
+		switch {
+		case liveFound && desiredFound:
+			toReplace = append(toReplace, struct {
+				tokens []string
+				value  any
+			}{tokens: tokens, value: runtime.DeepCopyJSONValue(liveVal)})
+		case !liveFound && desiredFound:
+			toRemove = append(toRemove, tokens)
+		case liveFound && !desiredFound:
+			if hasMapParentTokens(dryRunObj.Object, tokens) {
+				toReplace = append(toReplace, struct {
+					tokens []string
+					value  any
+				}{tokens: tokens, value: runtime.DeepCopyJSONValue(liveVal)})
+			}
+		}
+	}
+
+	for _, r := range toReplace {
+		setJSONTokens(dryRunObj.Object, r.tokens, r.value)
+	}
+
+	// Remove in reverse order (higher array indices / deeper paths first) so
+	// removing an element never shifts indices for subsequent removals.
+	sort.Slice(toRemove, func(i, j int) bool {
+		return compareTokensDesc(toRemove[i], toRemove[j])
+	})
+	for _, tokens := range toRemove {
+		removeJSONTokens(dryRunObj.Object, tokens)
+	}
+
+	return nil
+}
+
+func parseJSONPointer(pointer string) ([]string, error) {
+	if pointer == "" {
+		return nil, nil
+	}
+	if pointer[0] != '/' {
+		return nil, fmt.Errorf("invalid JSON pointer %q: must start with '/'", pointer)
+	}
+	parts := strings.Split(pointer[1:], "/")
+	for i, part := range parts {
+		if strings.ContainsRune(part, '~') {
+			part = strings.ReplaceAll(part, "~1", "/")
+			part = strings.ReplaceAll(part, "~0", "~")
+			parts[i] = part
+		}
+	}
+	return parts, nil
+}
+
+func lookupJSONTokens(root any, tokens []string) (any, bool) {
+	curr := root
+	for _, tok := range tokens {
+		switch node := curr.(type) {
+		case map[string]any:
+			v, ok := node[tok]
+			if !ok {
+				return nil, false
+			}
+			curr = v
+		case []any:
+			idx, err := strconv.Atoi(tok)
+			if err != nil || idx < 0 || idx >= len(node) {
+				return nil, false
+			}
+			curr = node[idx]
+		default:
+			return nil, false
+		}
+	}
+	return curr, true
+}
+
+func hasMapParentTokens(root any, tokens []string) bool {
+	if len(tokens) == 1 {
+		_, isMap := root.(map[string]any)
+		return isMap
+	}
+	parent, ok := lookupJSONTokens(root, tokens[:len(tokens)-1])
+	if !ok {
+		return false
+	}
+	_, isMap := parent.(map[string]any)
+	return isMap
+}
+
+func setJSONTokens(root any, tokens []string, val any) {
+	parent, ok := lookupJSONTokens(root, tokens[:len(tokens)-1])
+	if !ok {
+		return
+	}
+	last := tokens[len(tokens)-1]
+	switch node := parent.(type) {
+	case map[string]any:
+		node[last] = val
+	case []any:
+		if idx, err := strconv.Atoi(last); err == nil && idx >= 0 && idx < len(node) {
+			node[idx] = val
+		}
+	}
+}
+
+func removeJSONTokens(root any, tokens []string) {
+	parent, ok := lookupJSONTokens(root, tokens[:len(tokens)-1])
+	if !ok {
+		return
+	}
+	last := tokens[len(tokens)-1]
+	switch node := parent.(type) {
+	case map[string]any:
+		delete(node, last)
+	case []any:
+		idx, err := strconv.Atoi(last)
+		if err != nil || idx < 0 || idx >= len(node) {
+			return
+		}
+		updated := slices.Delete(node, idx, idx+1)
+		// Write the shortened slice back into its grandparent.
+		if len(tokens) == 1 {
+			return
+		}
+		setJSONTokens(root, tokens[:len(tokens)-1], updated)
+	}
+}
+
+func compareTokensDesc(a, b []string) bool {
+	minLen := min(len(a), len(b))
+	for i := range minLen {
+		if a[i] == b[i] {
+			continue
+		}
+		ai, aErr := strconv.Atoi(a[i])
+		bi, bErr := strconv.Atoi(b[i])
+		if aErr == nil && bErr == nil {
+			return ai > bi
+		}
+		return a[i] > b[i]
+	}
+	return len(a) > len(b)
 }
 
 // ApplyDiff applies the changes described in the provided jsondiff.DiffSet to
