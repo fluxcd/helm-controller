@@ -21,9 +21,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
+	extjsondiff "github.com/wI2L/jsondiff"
 	helmaction "helm.sh/helm/v4/pkg/action"
 	helmrelease "helm.sh/helm/v4/pkg/release/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -140,6 +143,19 @@ func Diff(ctx context.Context, config *helmaction.Configuration, rls *helmreleas
 	}
 	if len(ignoreRules) > 0 {
 		diffOpts = append(diffOpts, ignoreRules)
+
+		// The ignore rules above only filter the resulting diff. The
+		// server-side dry-run inside jsondiff still submits the chart
+		// values, so a validating webhook can reject the dry-run over a
+		// field the user explicitly ignored. Adopt the live values for
+		// ignored paths first, so admission sees what is already running.
+		compiled, err := jsondiff.CompileIgnoreRules(ignoreRules)
+		if err != nil {
+			return nil, err
+		}
+		if err := adoptIgnoredFieldValues(ctx, c, objects, compiled); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	// Actually diff the objects.
@@ -292,6 +308,107 @@ func (s sortableDiffs) Less(i, j int) bool {
 	}
 
 	return iDiff.GetName() < jDiff.GetName()
+}
+
+// adoptIgnoredFieldValues rewrites the desired objects in place so that
+// fields covered by drift detection ignore rules carry their live values.
+// Fields absent from the live object are removed from the desired object.
+// Objects that do not exist yet are left untouched: there is no live value
+// to adopt, and the chart value is what will be created.
+func adoptIgnoredFieldValues(ctx context.Context, c client.Client, objects []*unstructured.Unstructured, rules jsondiff.CompiledIgnoreRules) error {
+	var errs []error
+	for _, obj := range objects {
+		var paths []string
+		for selector, selectorPaths := range rules {
+			if selector.MatchUnstructured(obj) {
+				paths = append(paths, selectorPaths...)
+			}
+		}
+		// The root path excludes the whole object from diffing, so there
+		// is nothing to adopt for it.
+		paths = slices.DeleteFunc(paths, func(p string) bool { return p == jsondiff.IgnorePathRoot })
+		if len(paths) == 0 {
+			continue
+		}
+
+		live := &unstructured.Unstructured{}
+		live.SetGroupVersionKind(obj.GroupVersionKind())
+		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), live); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("failed to get %s for drift ignore rules: %w", diff.ResourceName(obj), err))
+			continue
+		}
+
+		var patch extjsondiff.Patch
+		for _, path := range paths {
+			value, found := valueAtJSONPointer(live.Object, path)
+			switch {
+			case found && parentExists(obj.Object, path):
+				// "add" creates or replaces, covering paths the chart
+				// does not declare but another controller set in-cluster.
+				patch = append(patch, extjsondiff.Operation{
+					Type:  extjsondiff.OperationAdd,
+					Path:  path,
+					Value: value,
+				})
+			case !found:
+				// Nothing live to adopt, so do not submit the chart
+				// value for a field the user asked to ignore.
+				patch = append(patch, extjsondiff.Operation{
+					Type: extjsondiff.OperationRemove,
+					Path: path,
+				})
+			}
+			// Found, but the parent is absent from the desired object:
+			// the field is not in the dry-run payload, nothing to do.
+		}
+		if err := jsondiff.ApplyPatchToUnstructured(obj, patch); err != nil {
+			errs = append(errs, fmt.Errorf("failed to adopt ignored field values for %s: %w", diff.ResourceName(obj), err))
+		}
+	}
+	return apierrutil.Reduce(apierrutil.Flatten(apierrutil.NewAggregate(errs)))
+}
+
+// parentExists reports whether the parent of the given JSON pointer exists
+// in the document. JSON Patch "add" cannot create intermediate objects, and
+// it does not need to: when the parent is absent from the desired object,
+// the ignored field is absent from the dry-run payload as well, so the live
+// value stands on its own.
+func parentExists(doc map[string]any, pointer string) bool {
+	parent := pointer[:strings.LastIndex(pointer, "/")]
+	if parent == "" {
+		return true
+	}
+	_, found := valueAtJSONPointer(doc, parent)
+	return found
+}
+
+// valueAtJSONPointer returns the value at the given RFC 6901 JSON pointer
+// in a decoded JSON document, and whether the path exists.
+func valueAtJSONPointer(doc map[string]any, pointer string) (any, bool) {
+	var current any = doc
+	for _, segment := range strings.Split(strings.TrimPrefix(pointer, "/"), "/") {
+		segment = strings.NewReplacer("~1", "/", "~0", "~").Replace(segment)
+		switch node := current.(type) {
+		case map[string]any:
+			value, ok := node[segment]
+			if !ok {
+				return nil, false
+			}
+			current = value
+		case []any:
+			index, err := strconv.Atoi(segment)
+			if err != nil || index < 0 || index >= len(node) {
+				return nil, false
+			}
+			current = node[index]
+		default:
+			return nil, false
+		}
+	}
+	return current, true
 }
 
 func replaceDisallowedFieldManagers(ctx context.Context, c client.Client, fieldOwner string, disallowedFieldManagers []string, obj *unstructured.Unstructured) error {

@@ -338,6 +338,14 @@ data:
 				{Paths: []string{"/data/globalKey"}},
 			},
 			want: func(namespace string, desired, cluster []*unstructured.Unstructured) jsondiff.DiffSet {
+				// Ignored fields adopt their live values in the desired
+				// object, so the dry-run submits what is already running.
+				partiallyIgnored := namespacedUnstructured(desired[1], namespace)
+				_ = unstructured.SetNestedField(partiallyIgnored.Object,
+					base64.StdEncoding.EncodeToString([]byte("changed")), "data", "key")
+				globallyIgnored := namespacedUnstructured(desired[2], namespace)
+				_ = unstructured.SetNestedField(globallyIgnored.Object,
+					base64.StdEncoding.EncodeToString([]byte("changed")), "data", "globalKey")
 				return jsondiff.DiffSet{
 					{
 						Type:          jsondiff.DiffTypeExclude,
@@ -345,7 +353,7 @@ data:
 					},
 					{
 						Type:          jsondiff.DiffTypeUpdate,
-						DesiredObject: namespacedUnstructured(desired[1], namespace),
+						DesiredObject: partiallyIgnored,
 						ClusterObject: cluster[1],
 						Patch: extjsondiff.Patch{
 							{
@@ -358,7 +366,7 @@ data:
 					},
 					{
 						Type:          jsondiff.DiffTypeNone,
-						DesiredObject: namespacedUnstructured(desired[2], namespace),
+						DesiredObject: globallyIgnored,
 						ClusterObject: cluster[2],
 					},
 					{
@@ -566,6 +574,125 @@ data:
 			}
 		})
 	}
+}
+
+// TestDiff_IgnoredFieldDryRun verifies that fields covered by drift
+// detection ignore rules keep their live values in the object sent for
+// the server-side dry-run. The Widget CRD rejects size shrinks through a
+// CEL transition rule, standing in for a validating webhook: the chart
+// declares a smaller size than the live object, and the dry-run must not
+// be rejected for a field the user told us to ignore.
+func TestDiff_IgnoredFieldDryRun(t *testing.T) {
+	g := NewWithT(t)
+	config, cleanup := newTestCluster(t)
+	t.Cleanup(func() {
+		if err := cleanup(); err != nil {
+			t.Logf("Failed to stop the test environment: %v", err)
+		}
+	})
+	getter := kube.NewMemoryRESTClientGetter(config)
+	c, err := client.New(config, client.Options{})
+	g.Expect(err).NotTo(HaveOccurred())
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+
+	crd := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apiextensions.k8s.io/v1",
+		"kind":       "CustomResourceDefinition",
+		"metadata":   map[string]any{"name": "widgets.example.com"},
+		"spec": map[string]any{
+			"group": "example.com",
+			"names": map[string]any{
+				"kind":     "Widget",
+				"listKind": "WidgetList",
+				"plural":   "widgets",
+				"singular": "widget",
+			},
+			"scope": "Namespaced",
+			"versions": []any{
+				map[string]any{
+					"name":    "v1",
+					"served":  true,
+					"storage": true,
+					"schema": map[string]any{
+						"openAPIV3Schema": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"spec": map[string]any{
+									"type": "object",
+									"properties": map[string]any{
+										"size": map[string]any{"type": "integer"},
+									},
+									"x-kubernetes-validations": []any{
+										map[string]any{
+											"rule":    "self.size >= oldSelf.size",
+											"message": "size cannot shrink",
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}}
+	g.Expect(c.Create(ctx, crd)).To(Succeed())
+	g.Eventually(func() bool {
+		got := &unstructured.Unstructured{}
+		got.SetGroupVersionKind(crd.GroupVersionKind())
+		if err := c.Get(ctx, client.ObjectKeyFromObject(crd), got); err != nil {
+			return false
+		}
+		conditions, found, err := unstructured.NestedSlice(got.Object, "status", "conditions")
+		if err != nil || !found {
+			return false
+		}
+		for _, condition := range conditions {
+			cond, ok := condition.(map[string]any)
+			if ok && cond["type"] == "Established" && cond["status"] == "True" {
+				return true
+			}
+		}
+		return false
+	}, time.Minute, time.Second).Should(BeTrue())
+
+	ns, err := generateNamespace(ctx, c, "diff-ignore")
+	g.Expect(err).NotTo(HaveOccurred())
+
+	// Live object: size was raised in-cluster after install.
+	live := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "example.com/v1",
+		"kind":       "Widget",
+		"metadata": map[string]any{
+			"name":      "widget",
+			"namespace": ns.Name,
+			"labels":    map[string]any{appManagedByLabel: appManagedByHelm},
+			"annotations": map[string]any{
+				helmReleaseNameAnnotation:      "ignored-field",
+				helmReleaseNamespaceAnnotation: ns.Name,
+			},
+		},
+		"spec": map[string]any{"size": int64(20)},
+	}}
+	g.Expect(c.Create(ctx, live, client.FieldOwner("helm-controller"))).To(Succeed())
+
+	// Chart manifest still declares the smaller size.
+	manifest := `---
+apiVersion: example.com/v1
+kind: Widget
+metadata:
+  name: widget
+spec:
+  size: 10`
+	rls := &helmrelease.Release{Name: "ignored-field", Namespace: ns.Name, Manifest: manifest}
+
+	set, err := Diff(ctx, &helmaction.Configuration{RESTClientGetter: getter}, rls,
+		"helm-controller", nil, v2.IgnoreRule{Paths: []string{"/spec/size"}})
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(set).To(HaveLen(1))
+	g.Expect(set[0].Type).To(Equal(jsondiff.DiffTypeNone))
 }
 
 func TestApplyDiff(t *testing.T) {
